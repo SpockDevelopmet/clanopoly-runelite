@@ -8,8 +8,13 @@ import java.awt.image.BufferedImage;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.net.http.*;
-import java.time.Duration;
+import java.io.IOException;
+import okhttp3.OkHttpClient;
+import okhttp3.MediaType;
+import okhttp3.Request;
+import okhttp3.RequestBody;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicReference;
@@ -29,7 +34,7 @@ import net.runelite.client.game.ItemStack;
 import net.runelite.client.game.ItemManager;
 import net.runelite.client.game.SpriteManager;
 import net.runelite.client.util.Text;
-@PluginDescriptor(name="Clanopoly",description="Opt-in XP, loot, raid reward and named pet tracking for clan events",enabledByDefault=false)
+@PluginDescriptor(name="Clanopoly",description="Opt-in XP, loot, raid reward and named pet tracking for clan events")
 public class ClanopolyPlugin extends Plugin {
  @Inject private Client client;
  @Inject private ClanopolyConfig config;
@@ -53,8 +58,24 @@ public class ClanopolyPlugin extends Plugin {
  private static final Set<String> RAIDS=Set.of("Chambers of Xeric","Theatre of Blood","Tombs of Amascut","The Fractured Archive");
  private final Set<String> petCandidates=new LinkedHashSet<>();
  private int petNoticeTick=-100, lootNoticeTick=-100;
- private final HttpClient http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
- private volatile ExecutorService worker;
+ @Inject private OkHttpClient runeLiteHttp;
+ private OkHttpClient http;
+ private volatile ScheduledExecutorService worker;
+ private static final MediaType JSON=MediaType.parse("application/json");
+ private static final RequestBody EMPTY_BODY=RequestBody.create(null,new byte[0]);
+
+ private static final class HttpResult {
+  final int status;
+  final String body;
+  HttpResult(int status,String body){this.status=status;this.body=body;}
+ }
+
+ private HttpResult send(Request request,boolean readBody) throws IOException {
+  try(Response response=http.newCall(request).execute()){
+   ResponseBody body=response.body();
+   return new HttpResult(response.code(),readBody&&body!=null?body.string():"");
+  }
+ }
  private volatile String signedInName;
  private volatile ExecutorService dashboardWorker;
  private ClanopolyPanel panel;
@@ -64,7 +85,10 @@ public class ClanopolyPlugin extends Plugin {
  @Override protected void startUp(){
   baseline.clear();
   signedInName=null;
-  ExecutorService active=new ThreadPoolExecutor(1,1,0,TimeUnit.SECONDS,new ArrayBlockingQueue<>(128),new ThreadPoolExecutor.AbortPolicy());
+  http=runeLiteHttp.newBuilder().callTimeout(8,TimeUnit.SECONDS)
+      .followRedirects(false).followSslRedirects(false).build();
+  ScheduledExecutorService active=Executors.newSingleThreadScheduledExecutor();
+  trackingSlots=new Semaphore(128);
   dashboardWorker=Executors.newSingleThreadExecutor();
   worker=active;
   linkToken="";
@@ -152,10 +176,9 @@ public class ClanopolyPlugin extends Plugin {
  private String playerToken(){return automaticMode()?linkToken:config.token();}
  private boolean trackingEnabled(){return automaticMode()?automaticAccount():config.enabled();}
 
- private HttpResponse<String> linkRequest(String path,String method,String token) throws java.io.IOException,InterruptedException {
-  return http.send(HttpRequest.newBuilder(URI.create(LINK_ORIGIN+path)).timeout(Duration.ofSeconds(8))
-    .header("X-Player-Token",token).method(method,HttpRequest.BodyPublishers.noBody()).build(),
-    HttpResponse.BodyHandlers.ofString());
+ private HttpResult linkRequest(String path,String method,String token) throws IOException {
+  return send(new Request.Builder().url(LINK_ORIGIN+path).header("X-Player-Token",token)
+      .method(method,"POST".equals(method)?EMPTY_BODY:null).build(),true);
  }
 
  private void toggleConnection(){
@@ -187,13 +210,13 @@ public class ClanopolyPlugin extends Plugin {
      SwingUtilities.invokeLater(()->{if(dashboardWorker==active&&panel!=null)panel.unavailable("Connect Discord to find your assigned event.");});
      return;
     }
-    HttpResponse<String> response=linkRequest("/runelite/connect","POST","");
-    if(response.statusCode()!=200){
+    HttpResult response=linkRequest("/runelite/connect","POST","");
+    if(response.status!=200){
      SwingUtilities.invokeLater(()->{if(dashboardWorker==active&&panel!=null)panel.unavailable(
-       response.statusCode()==503?"Discord connection is awaiting server setup.":"Could not start the Discord connection. Try again.");});
+       response.status==503?"Discord connection is awaiting server setup.":"Could not start the Discord connection. Try again.");});
      return;
     }
-    JsonObject data=gson.fromJson(response.body(),JsonObject.class);
+    JsonObject data=gson.fromJson(response.body,JsonObject.class);
     String token=data.get("token").getAsString();
     URI url=URI.create(data.get("authorize").getAsString());
     if(!token.matches("[A-Za-z0-9_-]{43}")||!"https".equals(url.getScheme())||!"discord.com".equals(url.getAuthority())
@@ -206,8 +229,7 @@ public class ClanopolyPlugin extends Plugin {
      panel.unavailable("Approve Clanopoly in your browser. This panel will update after you connect.");
      net.runelite.client.util.LinkBrowser.browse(url.toString());
     });
-   }catch(InterruptedException ex){Thread.currentThread().interrupt();}
-   catch(Exception ex){
+   }catch(Exception ex){
     SwingUtilities.invokeLater(()->{if(dashboardWorker==active&&panel!=null)panel.unavailable("Could not connect to Discord. Try again.");});
    }finally{
     SwingUtilities.invokeLater(()->{if(dashboardWorker==active)linkBusy=false;});
@@ -225,8 +247,8 @@ public class ClanopolyPlugin extends Plugin {
   linkBusy=true;
   active.execute(()->{
    try{
-    HttpResponse<String> response=linkRequest("/runelite/events","POST",token);
-    if(response.statusCode()==403){
+    HttpResult response=linkRequest("/runelite/events","POST",token);
+    if(response.status==403){
      Files.deleteIfExists(SESSION_FILE);
      SwingUtilities.invokeLater(()->{
       if(dashboardWorker!=active||!token.equals(linkToken)||panel==null)return;
@@ -238,8 +260,8 @@ public class ClanopolyPlugin extends Plugin {
      });
      return;
     }
-    if(response.statusCode()!=200)return;
-    JsonObject result=gson.fromJson(response.body(),JsonObject.class);
+    if(response.status!=200)return;
+    JsonObject result=gson.fromJson(response.body,JsonObject.class);
     if(!result.get("connected").getAsBoolean())return;
     if(!connected){
      Files.createDirectories(SESSION_FILE.getParent());
@@ -252,8 +274,7 @@ public class ClanopolyPlugin extends Plugin {
      connected=true;
      updateEventChoices(events);
     });
-   }catch(InterruptedException ex){Thread.currentThread().interrupt();}
-   catch(Exception ex){log.warn("Clanopoly Discord connection check failed");}
+   }catch(Exception ex){log.warn("Clanopoly Discord connection check failed");}
    finally{SwingUtilities.invokeLater(()->{if(dashboardWorker==active)linkBusy=false;});}
   });
  }
@@ -323,20 +344,18 @@ public class ClanopolyPlugin extends Plugin {
    active.execute(()->{
     try{
      URI url=base.resolve("/games/"+game+"/dashboard");
-     HttpResponse<String> response=sendWithRetry(HttpRequest.newBuilder(url)
-       .timeout(Duration.ofSeconds(8)).header("X-Player-Token",token).GET().build(),HttpResponse.BodyHandlers.ofString());
-     if(response.statusCode()==200){
-      JsonObject data=gson.fromJson(response.body(),JsonObject.class);
+     HttpResult response=send(new Request.Builder().url(url.toString())
+       .header("X-Player-Token",token).build(),true);
+     if(response.status==200){
+      JsonObject data=gson.fromJson(response.body,JsonObject.class);
       updateDashboard(target,active,origin,game,token,()->{
        try{target.showEvent(data,signedInName);}
        catch(RuntimeException ex){target.unavailable("Could not read event data.");}
       });
      }else{
-      String message=response.statusCode()==403?"Check your tracking token.":"Could not load this event.";
+      String message=response.status==403?"Check your tracking token.":"Could not load this event.";
       updateDashboard(target,active,origin,game,token,()->target.unavailable(message));
      }
-    }catch(InterruptedException ex){
-     Thread.currentThread().interrupt();
     }catch(Exception ex){
      updateDashboard(target,active,origin,game,token,()->target.unavailable("Could not reach the event."));
     }finally{dashboardPending.compareAndSet(active,null);}
@@ -457,48 +476,75 @@ public class ClanopolyPlugin extends Plugin {
   report.add("items",items);
   enqueue(origin,game,token,name,"loot",report,occurred);
  }
+ private volatile Semaphore trackingSlots=new Semaphore(128);
+
  private void enqueue(String origin,String game,String token,String name,String route,JsonObject report,double occurred){
   LinkedEvent selected=linkedEvent;
   if(automaticMode()&&selected!=null&&"finished".equals(selected.status))return;
+  ScheduledExecutorService active=worker;
+  Semaphore slots=trackingSlots;
+  if(active==null)return;
+  if(!slots.tryAcquire()){
+   log.warn("Clanopoly tracking queue full; report not queued");
+   return;
+  }
   report.addProperty("id",UUID.randomUUID().toString());
   report.addProperty("occurred_at",occurred);
-  try {
-   if(worker!=null&&!worker.isShutdown())worker.execute(()->submit(origin,game,token,name,route,report,occurred));
-  }catch(RejectedExecutionException ex){
-   log.warn("Clanopoly tracking queue full or stopped; report not queued");
-  }
- }
- private void submit(String origin,String game,String token,String name,String route,JsonObject report,double occurred){
-  try {
-   URI base=eventOrigin(origin,game);
-   if(token.isEmpty()||game.isEmpty())return;
-   if(!trackingEnabled()||!token.equals(playerToken())||!game.equals(eventId())||!origin.equals(config.endpoint()))return;
-   String url=base.resolve("/games/"+game).toString();
-   if("loot".equals(route)){
-    report.addProperty("player_name",name);
-    sendReport(url,route,token,report);
-    return;
-   }
-   HttpResponse<String> me=sendWithRetry(HttpRequest.newBuilder(URI.create(url+"/me")).timeout(Duration.ofSeconds(8)).header("X-Player-Token",token).GET().build(),HttpResponse.BodyHandlers.ofString());
-   if(me.statusCode()!=200)return;
-   JsonObject p=gson.fromJson(me.body(),JsonObject.class); if(!"live".equals(p.get("status").getAsString())||!normalize(name).equals(normalize(p.get("name").getAsString())))return;
-   JsonObject state=p.getAsJsonObject("state"); if(occurred<state.get("entered").getAsDouble()||state.get("visit").getAsInt()==0)return;
-   if(report.has("candidates")&&!resolvePet(p,report))return;
-   report.addProperty("visit",state.get("visit").getAsInt());
-   if(!trackingEnabled()||!token.equals(playerToken())||!game.equals(eventId())||!origin.equals(config.endpoint()))return;
-   sendReport(url,route,token,report);
-  } catch(InterruptedException ex){Thread.currentThread().interrupt();}catch(Exception ex){log.warn("Clanopoly tracking request failed");}
+  try{
+   active.execute(()->submit(active,slots,origin,game,token,name,route,report,occurred,0));
+  }catch(RejectedExecutionException ex){slots.release();}
  }
 
- private void sendReport(String url,String route,String token,JsonObject report)
-    throws java.io.IOException,InterruptedException {
-  HttpResponse<Void> result=sendWithRetry(HttpRequest.newBuilder(URI.create(url+"/"+route))
-    .timeout(Duration.ofSeconds(8)).header("X-Player-Token",token).header("Content-Type","application/json")
-    .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(report))).build(),HttpResponse.BodyHandlers.discarding());
-  if(result.statusCode()!=200)log.warn("Clanopoly event not accepted (HTTP {})",result.statusCode());
-  else if("loot".equals(route)||report.has("item")){
-   SwingUtilities.invokeLater(()->{if(panel!=null)panel.refreshIfActive();});
+ private void submit(ScheduledExecutorService active,Semaphore slots,String origin,String game,String token,
+                      String name,String route,JsonObject report,double occurred,int attempt){
+  boolean retryScheduled=false;
+  try{
+   if(worker!=active||!activeTracking(origin,game,token))return;
+   String url=eventOrigin(origin,game).resolve("/games/"+game).toString();
+   JsonObject payload=report.deepCopy();
+   if("loot".equals(route)){
+    payload.addProperty("player_name",name);
+   }else{
+    HttpResult me=sendTracking(new Request.Builder().url(url+"/me").header("X-Player-Token",token).build(),true);
+    if(me.status!=200)return;
+    JsonObject player=gson.fromJson(me.body,JsonObject.class);
+    if(!"live".equals(player.get("status").getAsString())||!normalize(name).equals(normalize(player.get("name").getAsString())))return;
+    JsonObject state=player.getAsJsonObject("state");
+    if(occurred<state.get("entered").getAsDouble()||state.get("visit").getAsInt()==0)return;
+    if(payload.has("candidates")&&!resolvePet(player,payload))return;
+    payload.addProperty("visit",state.get("visit").getAsInt());
+   }
+   if(worker!=active||!activeTracking(origin,game,token))return;
+   HttpResult result=sendTracking(new Request.Builder().url(url+"/"+route)
+       .header("X-Player-Token",token).post(RequestBody.create(JSON,gson.toJson(payload))).build(),false);
+   if(result.status!=200)log.warn("Clanopoly event not accepted (HTTP {})",result.status);
+   else if("loot".equals(route)||payload.has("item")){
+    SwingUtilities.invokeLater(()->{if(worker==active&&panel!=null)panel.refreshIfActive();});
+   }
+  }catch(IOException ex){
+   if(attempt<3&&worker==active){
+    try{
+     active.schedule(()->submit(active,slots,origin,game,token,name,route,report,occurred,attempt+1),
+         500L<<attempt,TimeUnit.MILLISECONDS);
+     retryScheduled=true;
+    }catch(RejectedExecutionException ignored){}
+   }else if(worker==active)log.warn("Clanopoly tracking request failed");
+  }catch(RuntimeException ex){
+   log.warn("Clanopoly tracking request failed");
+  }finally{
+   if(!retryScheduled)slots.release();
   }
+ }
+
+ private boolean activeTracking(String origin,String game,String token){
+  return !token.isEmpty()&&!game.isEmpty()&&trackingEnabled()
+      &&token.equals(playerToken())&&game.equals(eventId())&&origin.equals(config.endpoint());
+ }
+
+ private HttpResult sendTracking(Request request,boolean readBody) throws IOException {
+  HttpResult result=send(request,readBody);
+  if(result.status==408||result.status==429||result.status>=500)throw new IOException("Transient Clanopoly response");
+  return result;
  }
 
  static boolean resolvePet(JsonObject player,JsonObject report){
@@ -529,16 +575,5 @@ public class ClanopolyPlugin extends Plugin {
   return true;
  }
 
- private <T> HttpResponse<T> sendWithRetry(HttpRequest request,HttpResponse.BodyHandler<T> handler) throws java.io.IOException,InterruptedException {
-  for(int attempt=0;;attempt++){
-   if(!trackingEnabled() || !request.headers().firstValue("X-Player-Token").orElse("").equals(playerToken()) || !request.uri().getPath().startsWith("/games/"+eventId()+"/") || !request.uri().resolve("/").equals(URI.create(config.endpoint()).resolve("/")))throw new java.io.IOException("Tracking configuration changed");
-   try {
-    HttpResponse<T> response=http.send(request,handler);
-    int status=response.statusCode();
-    if(attempt>=3 || !(status==429 || status==408 || status>=500))return response;
-   } catch(java.io.IOException ex){if(attempt>=3)throw ex;}
-   Thread.sleep(500L << attempt);
-  }
- }
  static String normalize(String s){return s.replace('_',' ').replace('-',' ').replace('\u00a0',' ').trim().replaceAll("\\s+"," ").toLowerCase(Locale.ROOT);}
 }
