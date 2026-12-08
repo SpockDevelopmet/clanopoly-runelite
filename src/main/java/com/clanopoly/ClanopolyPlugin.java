@@ -6,8 +6,7 @@ import java.awt.Color;
 import java.awt.RenderingHints;
 import java.awt.image.BufferedImage;
 import java.net.URI;
-import java.nio.file.Files;
-import java.nio.file.Path;
+import java.io.BufferedReader;
 import java.io.IOException;
 import okhttp3.OkHttpClient;
 import okhttp3.MediaType;
@@ -21,7 +20,6 @@ import java.util.concurrent.atomic.AtomicReference;
 import javax.swing.SwingUtilities;
 import javax.swing.JOptionPane;
 import javax.swing.Timer;
-import net.runelite.client.RuneLite;
 import net.runelite.client.ui.ClientToolbar;
 import net.runelite.client.ui.NavigationButton;
 import net.runelite.api.*;
@@ -33,8 +31,9 @@ import net.runelite.client.plugins.loottracker.LootReceived;
 import net.runelite.client.game.ItemStack;
 import net.runelite.client.game.ItemManager;
 import net.runelite.client.game.SpriteManager;
+import net.runelite.client.util.Filepath;
 import net.runelite.client.util.Text;
-@PluginDescriptor(name="Clanopoly",description="Opt-in XP, loot, raid reward and named pet tracking for clan events")
+@PluginDescriptor(name="Clanopoly",internalName="clanopoly",description="Opt-in XP, loot, raid reward and named pet tracking for clan events")
 public class ClanopolyPlugin extends Plugin {
  @Inject private Client client;
  @Inject private ClanopolyConfig config;
@@ -45,7 +44,9 @@ public class ClanopolyPlugin extends Plugin {
  private static final org.slf4j.Logger log=org.slf4j.LoggerFactory.getLogger(ClanopolyPlugin.class);
  private final Map<Skill,Integer> baseline=new EnumMap<>(Skill.class);
  private static final String LINK_ORIGIN="https://clanopoly-api.onrender.com";
- private static final Path SESSION_FILE=RuneLite.PLUGIN_DATA.resolve("clanopoly/discord-session");
+ private Filepath sessionFile() throws IOException {
+  return getPluginDirectory().joinSegment("discord-session");
+ }
  private volatile String linkToken="";
  private volatile LinkedEvent linkedEvent;
  private volatile boolean connected;
@@ -95,9 +96,9 @@ public class ClanopolyPlugin extends Plugin {
   linkedEvent=null;
   connected=false;
   nextDiscovery=0;
-  try{
-   String stored=Files.readString(SESSION_FILE).trim();
-   if(stored.matches("[A-Za-z0-9_-]{43}"))linkToken=stored;
+  try(BufferedReader reader=sessionFile().openBufferedReader()){
+   String stored=reader.readLine();
+   if(stored!=null&&stored.trim().matches("[A-Za-z0-9_-]{43}"))linkToken=stored.trim();
   }catch(java.io.IOException ignored){}
   SwingUtilities.invokeLater(()->{
    if(worker!=active)return;
@@ -201,7 +202,7 @@ public class ClanopolyPlugin extends Plugin {
   panel.unavailable(disconnect?"Disconnecting…":"Opening Discord…");
   active.execute(()->{
    try{
-    if(disconnect)Files.deleteIfExists(SESSION_FILE);
+    if(disconnect)sessionFile().deleteIfExists();
     if(!oldToken.isEmpty()){
      try{linkRequest("/runelite/connect","DELETE",oldToken);}
      catch(java.io.IOException ignored){}
@@ -249,7 +250,7 @@ public class ClanopolyPlugin extends Plugin {
    try{
     HttpResult response=linkRequest("/runelite/events","POST",token);
     if(response.status==403){
-     Files.deleteIfExists(SESSION_FILE);
+     sessionFile().deleteIfExists();
      SwingUtilities.invokeLater(()->{
       if(dashboardWorker!=active||!token.equals(linkToken)||panel==null)return;
       linkedEvent=null;
@@ -264,8 +265,9 @@ public class ClanopolyPlugin extends Plugin {
     JsonObject result=gson.fromJson(response.body,JsonObject.class);
     if(!result.get("connected").getAsBoolean())return;
     if(!connected){
-     Files.createDirectories(SESSION_FILE.getParent());
-     Files.writeString(SESSION_FILE,token);
+     Filepath file=sessionFile();
+     file.getParent().createDirectories();
+     file.write(token);
     }
     List<LinkedEvent> events=new ArrayList<>();
     for(JsonElement row:result.getAsJsonArray("events"))events.add(new LinkedEvent(row.getAsJsonObject()));
